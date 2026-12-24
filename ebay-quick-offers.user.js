@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         eBay quick offers (5 / 10 / 15%)
+// @name         eBay quick offers (5 to 15%)
 // @namespace    https://github.com/JA-Marshall/ebay-shortcuts
-// @version      1.0.0
-// @description  One-click 5%, 10% and 15% "Send offers" buttons on Seller Hub's active listings page.
+// @version      2.0.0
+// @description  One-click 5%, 7.5%, 10%, 12.5% and 15% offers on Seller Hub's active listings page, sent in the background.
 // @match        https://www.ebay.co.uk/sh/lst/active*
 // @run-at       document-idle
 // @grant        none
@@ -10,42 +10,173 @@
 // @downloadURL  https://raw.githubusercontent.com/JA-Marshall/ebay-shortcuts/main/ebay-quick-offers.user.js
 // ==/UserScript==
 
-// Each button drives eBay's own "Send offers" form: open it, type the percentage,
-// check the form shows the right item and discount, press Send offers.
-// Everything else in the form (automated offer, duration, counter-offers, message)
-// is left as eBay fills it in. If a check fails, nothing is sent and the form stays open.
+// Each button makes the same requests as eBay's own "Send offers" form, without opening it:
+// read the listing's price and eligibility, then send the offer. The automated offer, its
+// duration and counter-offers follow the seller's saved eBay offer preferences, as the form does.
 
 (() => {
   'use strict';
 
-  const PERCENTS = [5, 10, 15];
+  const PERCENTS = [5, 7.5, 10, 12.5, 15]; // eBay refuses anything under 5%
+  const MESSAGE = "Here's your chance to get this item at a great price."; // eBay's default
   const CONFIRM_MS = 4000;
+  const ENDPOINT = '/sh/lst/sio/gql';
+
+  // eBay only answers queries it knows, so these must keep every field its own form asks for.
+  const PREFERENCES = `query getSellerPreferenceV2 {
+    currentUser { sellerProfile {
+      sellerPreferences { sellerOfferPreferences {
+        allowAutoSIO allowCounterOffers couponMessage sendCoupon showAutoSIOHelpText singlePriceMode bulkPriceMode
+        showItemBasedAutoSIOEducationBanner skipSendOfferSuccessMessage selectedAutomationDuration
+        showSendOfferCheckBoxHelpText showOfferMgmtHelpText
+      } }
+      sellerInitiatedOfferEligibility { priceModeEligibility { map { key value } } }
+    } }
+  }`;
+
+  const DETAILS = `query getListingItemsDetailV3($listingsByIdsInput: ListingsByIdsInput!) {
+    listingsByIdsV2(input: $listingsByIdsInput) { listings {
+      id title image { height id url width }
+      sellerInitiatedOfferDetails {
+        minimumOfferDiscountPercent maximumOfferDiscountPercent
+        minimumAmountOffDiscount { original { amount currency } }
+        maximumAmountOffDiscount { original { amount currency } }
+        minimumOfferAmount { original { amount currency } }
+        maximumOfferAmount { original { amount currency } }
+        interestedBuyerCount
+        eligibilityDetails {
+          manualOffer { eligible ineligibilityReasons }
+          automatedOfferSetup { eligible ineligibilityReasons }
+        }
+      }
+      price { buyNowPrice { original { amount currency } } }
+      minimalShippingCostToBuyer { shippingType isFree costType cost { original { amount currency } } }
+    } }
+  }`;
+
+  const SEND = `mutation initiateSIO($sendBulkSellerInitiatedOfferInput: SendBulkSellerInitiatedOfferInput!) {
+    sendBulkSellerInitiatedOffer(input: $sendBulkSellerInitiatedOfferInput) {
+      sellerInitiatedOfferStatuses { configAllowAutoSIOSuccess sendOfferSuccess listingId sendOfferFailureReasons }
+      sellerInitiatedOfferError { message }
+    }
+  }`;
+
+  const AUTOMATE = `mutation SetupAutomatedOffers($input: SetupAutomatedOfferInput) {
+    setupAutomatedOffers(input: $input) { setupAutomatedOfferResults { listingId success } }
+  }`;
 
   const state = new Map(); // listing id -> { text, colour, locked }
   const queue = [];
   let running = false;
+  let token = ''; // eBay returns a fresh one with every answer
+  let preferences = null;
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  async function waitFor(test, ms) {
-    const end = Date.now() + ms;
-    for (;;) {
-      const got = test();
-      if (got) return got;
-      if (Date.now() > end) return null;
-      await sleep(100);
-    }
+  async function ask(query, moduleName, variables) {
+    const response = await fetch(ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/graphql-response+json',
+        srt: token,
+      },
+      body: JSON.stringify({ query, variables, moduleName }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) throw new Error(`eBay answered ${response.status}`);
+    const answer = await response.json();
+    if (answer.csrfToken) token = answer.csrfToken;
+    if (answer.errors?.length || !answer.data) throw new Error(answer.errors?.[0]?.message || 'eBay gave no answer');
+    return answer.data;
   }
 
-  const visible = (selector) =>
-    [...document.querySelectorAll(selector)].filter((el) => !el.hidden && el.getClientRects().length);
+  // Midnight today to the end of the last day, as eBay's form sends it.
+  function automationDates(days) {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    return [start.toISOString(), new Date(start.getTime() + (days + 1) * 86400000 - 1).toISOString()];
+  }
 
-  const offerForm = () =>
-    visible('[role="dialog"]').find((d) => /^\s*Send offers/.test(d.textContent));
+  const money = (amount, currency) =>
+    new Intl.NumberFormat('en-GB', { style: 'currency', currency }).format(amount);
 
-  const successPopup = () =>
-    visible('.auto-offer__success, .snackbar-dialog').find(
-      (d) => d.matches('.auto-offer__success') || /offer/i.test(d.textContent));
+  // Returns the status text. Errors thrown after the send request carry `pressed`,
+  // because eBay may have sent the offer even though no clear answer came back.
+  async function sendOffer(id, percent) {
+    if (!preferences) {
+      const p = await ask(PREFERENCES, 'SIO-getSellerPreference');
+      preferences = p.currentUser?.sellerProfile?.sellerPreferences?.sellerOfferPreferences;
+      if (!preferences) throw new Error('Could not read your offer settings, nothing sent');
+    }
+
+    const details = await ask(DETAILS, 'SIO-fetchItemDetails', { listingsByIdsInput: { listingIds: [{ id }] } });
+    const listing = details.listingsByIdsV2?.listings?.find((l) => l.id === id);
+    const offer = listing?.sellerInitiatedOfferDetails;
+    const price = listing?.price?.buyNowPrice?.original;
+    if (!offer || !(Number(price?.amount) > 0)) throw new Error('Could not read the listing, nothing sent');
+    if (percent < Number(offer.minimumOfferDiscountPercent) || percent > Number(offer.maximumOfferDiscountPercent)) {
+      throw new Error(`eBay does not allow ${percent}% here, nothing sent`);
+    }
+
+    const auto = Boolean(preferences.allowAutoSIO);
+    const counter = Boolean(preferences.allowCounterOffers);
+    const { manualOffer, automatedOfferSetup } = offer.eligibilityDetails;
+    const manual = manualOffer.eligible;
+    if (!manual && !(auto && automatedOfferSetup.eligible)) {
+      throw new Error(`Not eligible (${[manualOffer.ineligibilityReasons].flat().filter(Boolean).join(', ') || 'no reason given'})`);
+    }
+
+    const [start, end] = automationDates(preferences.selectedAutomationDuration ?? 7);
+    const amount = (+(Number(price.amount) * (1 - percent / 100)).toFixed(2)).toFixed(2);
+    const listings = [{ listingId: id, offerPrice: { amount, currency: price.currency } }];
+    const shown = money(amount, price.currency);
+
+    try {
+      if (!manual) {
+        const data = await ask(AUTOMATE, 'SIO-setupAutomatedOffers', {
+          input: {
+            allowCounterOffers: counter,
+            message: MESSAGE,
+            selectedPriceMode: 'PERCENTAGE_OFF',
+            listings,
+            startDate: start,
+            endDate: end,
+          },
+        });
+        const result = data.setupAutomatedOffers?.setupAutomatedOfferResults?.find((r) => r.listingId === id);
+        if (!result) throw new Error('no clear answer');
+        if (!result.success) throw Object.assign(new Error('eBay refused the automated offer'), { refused: true });
+        return `✓ ${percent}% automated offer on (${shown})`;
+      }
+
+      const data = await ask(SEND, 'SIO-launchSIO', {
+        sendBulkSellerInitiatedOfferInput: {
+          bulkSellerInitiatedOffer: {
+            message: MESSAGE,
+            listings,
+            sellerInitiatedOfferConfigInput: {
+              selectedPriceMode: 'PERCENTAGE_OFF',
+              allowCounterOffer: counter,
+              allowAutoSIO: auto,
+              ...(auto && { automationStartDate: start, automationEndDate: end }),
+            },
+          },
+        },
+      });
+      const sent = data.sendBulkSellerInitiatedOffer;
+      const result = sent?.sellerInitiatedOfferStatuses?.find((r) => r.listingId === id);
+      if (!result && !sent?.sellerInitiatedOfferError) throw new Error('no clear answer');
+      if (!result?.sendOfferSuccess) {
+        const why = [result?.sendOfferFailureReasons].flat().filter(Boolean).join(', ') ||
+          sent.sellerInitiatedOfferError?.message || 'no reason given';
+        throw Object.assign(new Error(`eBay refused: ${why}`), { refused: true });
+      }
+      const buyers = offer.interestedBuyerCount;
+      return `✓ ${percent}% sent, ${shown}` + (buyers ? ` to ${buyers} buyer${buyers === 1 ? '' : 's'}` : '');
+    } catch (e) {
+      if (e.refused) throw e;
+      throw Object.assign(new Error(`Not confirmed (${e.message}). Check your Offers page`), { pressed: true });
+    }
+  }
 
   const sendButtonIn = (row) =>
     [...row.querySelectorAll('.primary-action__button')].find((b) => b.textContent.trim() === 'Send offers');
@@ -53,64 +184,21 @@
   const findRow = (id) => document.querySelector(`tr.grid-row[data-id="${CSS.escape(id)}"]`);
 
   // Margin after the discount, read from the Storehouse cost box when it is on the row.
+  // It lists whole 5% steps, so a step in between is taken as halfway.
   function marginAt(row, percent) {
     const box = row.querySelector('.storehouse-cost-box');
-    const m = box && box.textContent.match(new RegExp(`(?:^|\\D)${percent}%:\\s*(-?\\d+)%`));
-    return m ? Number(m[1]) : null;
+    if (!box) return null;
+    const listed = new Map(
+      [...box.textContent.matchAll(/(\d+)%:\s*(-?\d+)%/g)].map((m) => [Number(m[1]), Number(m[2])]));
+    const below = listed.get(Math.floor(percent / 5) * 5);
+    const above = listed.get(Math.ceil(percent / 5) * 5);
+    return below === undefined || above === undefined ? null : (below + above) / 2;
   }
 
   function setStatus(id, text, colour, locked) {
     state.set(id, { text, colour, locked });
     const row = findRow(id);
     if (row) paint(row, id);
-  }
-
-  // Send was pressed but eBay's answer was not seen, so keep the row locked against a second offer.
-  const unconfirmed = (message) => Object.assign(new Error(message), { pressed: true });
-
-  async function sendOffer(id, percent) {
-    if (offerForm()) throw new Error('Close the open offer form first');
-    const row = findRow(id);
-    const open = row && sendButtonIn(row);
-    if (!open) throw new Error('Listing no longer on the page');
-    open.click();
-
-    const ready = await waitFor(() => {
-      const f = offerForm();
-      return f && f.querySelector(`a[href*="/itm/${id}"]`) && f.querySelector('input.textbox__control') && f;
-    }, 15000);
-    if (!ready) throw new Error('Form did not load, nothing sent');
-
-    const items = new Set(
-      [...ready.querySelectorAll('a[href*="/itm/"]')].map((a) => a.pathname.match(/\/itm\/(\d+)/)?.[1]));
-    if (items.size !== 1 || !items.has(id)) throw new Error('Wrong item in form, nothing sent');
-    const type = ready.querySelector('.listbox-button__control');
-    if (!type || type.textContent.trim() !== 'Percent off') throw new Error('Form not on Percent off, nothing sent');
-
-    const input = ready.querySelector('input.textbox__control');
-    input.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(percent));
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    input.blur();
-
-    // eBay shows "Offer: £x £y ( 10% off)" once it has accepted the figure.
-    const accepted = new RegExp(`\\(\\s*${percent}% off\\s*\\)`);
-    const send = await waitFor(() => {
-      const f = offerForm();
-      if (!f || !accepted.test(f.textContent)) return null;
-      return [...f.querySelectorAll('button.btn--primary')].find(
-        (b) => b.textContent.trim() === 'Send offers' && !b.disabled);
-    }, 5000);
-    if (!send) throw new Error(`eBay did not accept ${percent}%, nothing sent`);
-    send.click();
-
-    // The form closes when eBay has answered; it stays open to show an error.
-    if (!(await waitFor(() => !offerForm(), 20000))) throw unconfirmed('Not confirmed, see the form');
-    const popup = await waitFor(successPopup, 5000);
-    if (!popup) throw unconfirmed('Not confirmed, check your Offers page');
-    popup.querySelector('.lightbox-dialog__close')?.click();
-    await waitFor(() => !visible('.auto-offer__success').length, 3000);
   }
 
   async function run() {
@@ -120,12 +208,9 @@
       const { id, percent } = queue.shift();
       setStatus(id, `Sending ${percent}%…`, '#9ca3af', true);
       try {
-        await sendOffer(id, percent);
-        setStatus(id, `✓ ${percent}% sent`, '#4ade80', true);
+        setStatus(id, await sendOffer(id, percent), '#4ade80', true);
       } catch (e) {
         setStatus(id, e.message, '#f87171', Boolean(e.pressed));
-        // Stop here: a form may be open and needs looking at.
-        for (const q of queue.splice(0)) setStatus(q.id, 'Not sent, stopped after an error', '#fbbf24', false);
       }
     }
     running = false;
@@ -136,7 +221,7 @@
     const margin = marginAt(findRow(id), percent);
     if (margin !== null && margin < 0 && !button.dataset.armed) {
       button.dataset.armed = '1';
-      button.textContent = 'Loss! Sure?';
+      button.textContent = 'Loss?';
       setTimeout(() => {
         delete button.dataset.armed;
         button.textContent = `${percent}%`;
@@ -180,7 +265,7 @@
         b.textContent = `${percent}%`;
         b.title = `Send a ${percent}% off offer now`;
         b.style.cssText =
-          'flex:1 1 0;min-width:44px;padding:5px 4px;border:0;border-radius:14px;background:#0968f6;color:#fff;font:600 12px system-ui,sans-serif;cursor:pointer';
+          'flex:1 1 44px;padding:5px 2px;border:0;border-radius:14px;background:#0968f6;color:#fff;font:600 12px system-ui,sans-serif;cursor:pointer';
         b.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();

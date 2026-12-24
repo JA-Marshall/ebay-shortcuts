@@ -26,9 +26,9 @@ Edit the `BUTTONS` list at the top of the script: each entry is a label, a link 
 
 ## Quick offers (separate script)
 
-**[ebay-quick-offers.user.js (raw)](https://raw.githubusercontent.com/JA-Marshall/ebay-shortcuts/main/ebay-quick-offers.user.js)** adds **5% / 10% / 15%** buttons under each **Send offers** button on Seller Hub's active listings page. One click sends that discount to the listing's interested buyers.
+**[ebay-quick-offers.user.js (raw)](https://raw.githubusercontent.com/JA-Marshall/ebay-shortcuts/main/ebay-quick-offers.user.js)** adds **5% / 7.5% / 10% / 12.5% / 15%** buttons under each **Send offers** button on Seller Hub's active listings page. One click sends that discount to the listing's interested buyers, in the background, without opening eBay's form. eBay does not accept offers under 5%.
 
-- It fills in and submits eBay's own Send offers form, so automated offers, duration, counter-offers and the message stay at eBay's defaults.
-- You can click several rows in a row; they are sent one at a time.
-- It checks the item and discount in the form before sending. If anything is off, it stops and leaves the form open.
+- It makes the same requests as eBay's form. The automated offer, its duration and counter-offers follow your saved eBay offer preferences, and the message is eBay's default.
+- You can click several rows in a row; they are sent one at a time. The result shows under the buttons.
 - There is no undo. If a cost box on the row shows the discount would lose money, the button asks for a second click.
+- If eBay's answer never arrives, the row says so and stays locked, so an offer isn't sent twice.
